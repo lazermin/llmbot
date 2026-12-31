@@ -16,7 +16,7 @@ changes_made=false
 old_unit=false
 old_user_unit=false
 code_files=(bot.py telegram_format.py attachments.py sandbox.py dialogues.py access.py
-    evidence.py redaction.py credentials.py encrypt-api-key.py requirements.txt VERSION)
+    evidence.py redaction.py credentials.py encrypt-api-key.py requirements.txt VERSION update.sh)
 
 fail() {
     printf '%s\n' "$*" >&2
@@ -271,7 +271,7 @@ configure_env() (
 )
 
 prepare_system_install() {
-    local account account_uid account_home account_shell file
+    local account account_uid account_home account_shell file mode
     systemctl show-environment >/dev/null ||
         fail "Системный systemd недоступен. Для ручного запуска используйте --no-service."
 
@@ -311,7 +311,9 @@ prepare_system_install() {
         # запускать откат, а не оставлять смешанный набор файлов.
         changes_made=true
         for file in "${code_files[@]}"; do
-            install -m 0644 -- "$source_dir/$file" "$project_dir/$file"
+            mode=0644
+            if [[ "$file" == update.sh ]]; then mode=0755; fi
+            install -m "$mode" -- "$source_dir/$file" "$project_dir/$file"
         done
         if [[ ! -e "$project_dir/prompt.txt" ]]; then
             install -m 0644 -- "$source_dir/prompt.txt" "$project_dir/prompt.txt"

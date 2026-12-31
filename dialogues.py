@@ -14,10 +14,16 @@ ATTACHMENT_MEMORY_LIMIT = 64 * 1024**2
 
 
 @dataclass(frozen=True)
+class WebSource:
+    url: str
+    title: str
+
+
+@dataclass(frozen=True)
 class Reply:
     text: str
     truncated: bool = False
-    sources: str = ""
+    sources: tuple[WebSource, ...] = ()
     web_calls: list[dict] = field(default_factory=list)
     model: str = ""
     web_status: str = ""
@@ -34,6 +40,7 @@ class Request:
     explicit_web: bool = False
     incident: bool = False
     search: Search | None = None
+    reply_context: str | None = None
 
 
 @dataclass(frozen=True)

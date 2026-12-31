@@ -28,8 +28,16 @@ class Access:
             os.close(fd)
             database.chmod(0o600)
         self.db = sqlite3.connect(database if database is not None else ":memory:")
+        self.db.execute("PRAGMA foreign_keys = ON")
         with self.db:
             self.db.execute("CREATE TABLE IF NOT EXISTS allowed (user_id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS allowed_profiles (
+                    user_id INTEGER PRIMARY KEY REFERENCES allowed(user_id) ON DELETE CASCADE,
+                    username TEXT NOT NULL,
+                    name TEXT NOT NULL
+                )
+            """)
 
     def permits(self, user_id: int) -> bool:
         return user_id == self.owner or self.db.execute(
@@ -38,14 +46,31 @@ class Access:
 
     def allow(self, user_id: int, label: str) -> None:
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO allowed VALUES (?, ?)", (user_id, label))
+            self.db.execute(
+                "INSERT INTO allowed (user_id, label) VALUES (?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET label = excluded.label",
+                (user_id, label),
+            )
+
+    def record_profile(self, user_id: int, username: str, name: str) -> None:
+        with self.db:
+            self.db.execute("""
+                INSERT INTO allowed_profiles (user_id, username, name)
+                SELECT user_id, ?, ? FROM allowed WHERE user_id = ?
+                ON CONFLICT(user_id) DO UPDATE SET username = excluded.username, name = excluded.name
+                WHERE allowed_profiles.username != excluded.username OR allowed_profiles.name != excluded.name
+            """, (username, name, user_id))
 
     def revoke(self, user_id: int) -> bool:
         with self.db:
             return self.db.execute("DELETE FROM allowed WHERE user_id = ?", (user_id,)).rowcount > 0
 
-    def users(self) -> list[tuple[int, str]]:
-        return self.db.execute("SELECT user_id, label FROM allowed ORDER BY user_id").fetchall()
+    def users(self) -> list[tuple[int, str, str, str]]:
+        return self.db.execute("""
+            SELECT allowed.user_id, COALESCE(username, ''), COALESCE(name, ''), label
+            FROM allowed LEFT JOIN allowed_profiles USING (user_id)
+            ORDER BY allowed.user_id
+        """).fetchall()
 
 
 @dataclass

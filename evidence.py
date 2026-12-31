@@ -12,7 +12,15 @@ CLOCK = re.compile(r"(?<!\d)\d{2}:\d{2}(?::\d{2})?(?!\d)")
 ERROR = re.compile(r"\b(?:error|fail\w*|fatal|timeout|panic|denied|ошиб\w*|сбой|авари\w*)\b", re.I)
 WORD = re.compile(r"[\w.-]{3,}")
 REFERENCE = re.compile(r"\[\[F(\d{1,9}):(?:L(\d{1,9})(?:-L(\d{1,9}))?|P(\d{1,5}))\]\]")
-FIND_HELP = "Пример: /find --from 14:20 --to 14:30 timeout. Можно указать дату ISO или время."
+FIND_HELP = (
+    "Отправьте журнал как файл .log или .txt в активный диалог и дождитесь подтверждения загрузки.\n\n"
+    "/find timeout — найти фразу в журнале\n"
+    "/find --from 14:20 --to 14:30 timeout — найти фразу в указанном интервале\n"
+    "/find --from 14:20 --to 14:30 — поиск только по времени\n"
+    "/find reset — сбросить фильтр\n\n"
+    "Для поиска по интервалу нужны метки времени в журнале. После поиска отправьте /incident, "
+    "чтобы разобрать найденные фрагменты."
+)
 
 
 @dataclass(frozen=True)

@@ -40,14 +40,15 @@ from attachments import (
     LimitedBuffer, PageImage, image_url, size_message,
 )
 from credentials import read_llm_credential
-from dialogues import DOCUMENT_CONTEXT_LIMIT, Dialogues, Reply, Request, Retry
+from dialogues import DOCUMENT_CONTEXT_LIMIT, Dialogues, Reply, Request, Retry, WebSource
 from evidence import Evidence, FIND_HELP, Search, choose_lines, find_lines, parse_search, verify_references
 from redaction import redact
 from sandbox import extract_attachment
-from telegram_format import formatted_chunks, telegram_chunks
+from telegram_format import TextLink, formatted_chunks, links_as_text, normalize_model_markup, telegram_chunks
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("llmbot")
+HISTORY_CONTEXT_LIMIT = 24_000
 WEB_MODEL = "deepseek-flash"
 WEB_TOOLS = [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]
 WEB_QUESTION = re.compile(
@@ -86,19 +87,39 @@ INCIDENT_GUIDANCE = (
     "Если данных мало, перечисли, что нужно запросить у заказчика. Не утверждай, что выполнял команды."
 )
 HELP = (
-    "Прикрепите файлы или фото, затем задайте общий вопрос. Подпись к файлу запустит анализ сразу.\n\n"
-    "/files — вложения текущего диалога\n"
-    "/chat — список диалогов и управление\n"
-    "/status — активная модель и доступные возможности\n"
-    "/id — ваш Telegram ID для выдачи доступа\n"
-    "/find — поиск по вложенным журналам\n"
-    "/export — выгрузить последний разбор инцидента\n"
-    "/stop — остановить запрос и очистить очередь\n"
-    "/model — выбор текстовой модели\n"
-    "/incident описание — разбор инцидента по истории и файлам\n"
+    "<b>Диалоги и контекст</b>\n"
+    "Отправьте вопрос обычным сообщением. Чтобы уточнить конкретный ответ бота, выберите «Ответить» в Telegram. "
+    "Модель получит текст выбранного сообщения и уточнение. Для длинного ответа используется выбранная часть.\n"
+    "Обычный запрос использует историю активного диалога. По умолчанию хранятся 4 пары вопрос–ответ, "
+    "настройка HISTORY_TURNS допускает от 0 до 20. Модели передаётся до 24 000 символов истории. "
+    "После перезапуска история и вложения в боте очищаются.\n"
+    "/chat — список, создание и переключение диалогов\n"
+    "/new — очистить историю и вложения активного диалога\n\n"
+    "<b>Файлы и диагностика</b>\n"
+    "Отправьте файлы или фото. Вопрос в подписи к отдельному файлу запускает анализ сразу.\n"
+    "/files — посмотреть вложения активного диалога\n"
+    "/find timeout — найти фразу в журнале. Сначала отправьте журнал как файл .log или .txt.\n"
+    "/find — примеры поиска по фразе и времени. /find reset — сбросить фильтр.\n"
+    "/incident [описание] — разобрать инцидент по истории и файлам\n"
+    "/export — выгрузить последний разбор инцидента\n\n"
+    "<b>Поиск и управление запросами</b>\n"
     "/web вопрос — искать в интернете или открыть ссылку через DeepSeek\n"
-    "/new — сбросить историю и файлы текущего диалога\n"
-    "/help — показать справку"
+    "/model — выбрать текстовую модель\n"
+    "/status — проверить модель, историю и возможности бота\n"
+    "/stop — остановить запрос и очистить очередь\n\n"
+    "<b>Сведения о боте</b>\n"
+    "/id — узнать свой Telegram ID для выдачи доступа\n"
+    "/version — версия LLMBot\n"
+    "/help — показать эту справку"
+)
+ACCESS_HELP = (
+    "\n\n<b>Управление доступом (владелец)</b>\n"
+    "Пользователь открывает чат с ботом, отправляет /id и передаёт вам числовой ID.\n"
+    "/allow ID [имя] — выдать доступ. Имя для списка необязательно. Пример: /allow 123456789 Анна. "
+    "После выдачи доступа пользователь отправляет /start.\n"
+    "/users — показать ID, @логины, имена в Telegram и подписи. "
+    "Для известных Telegram чатов бот подгружает недостающие данные профиля.\n"
+    "/revoke ID — отозвать доступ, остановить запросы и очистить диалоги этого пользователя в памяти бота"
 )
 
 
@@ -213,7 +234,7 @@ def load_settings() -> Settings:
     )
 
 
-def source_list(message: dict, web_calls: list[dict]) -> str:
+def source_list(message: dict, web_calls: list[dict]) -> tuple[WebSource, ...]:
     candidates = [
         item.get("url_citation", {})
         for item in message.get("annotations") or []
@@ -225,7 +246,7 @@ def source_list(message: dict, web_calls: list[dict]) -> str:
         for call in step.get("calls", [])
         if call.get("status") == "completed" and call.get("page")
     )
-    lines = []
+    sources = []
     seen = set()
     for source in candidates:
         url = source.get("url", "")
@@ -240,11 +261,11 @@ def source_list(message: dict, web_calls: list[dict]) -> str:
         if url in seen or redact(url)[1]:
             continue
         seen.add(url)
-        title = redact(" ".join(str(source.get("title") or "").split()))[0][:140]
-        lines.append(f"• {escape(title)} — {escape(url)}" if title and title != url else f"• {escape(url)}")
-        if len(lines) == 5:
+        title = " ".join(str(source.get("title") or "").split())
+        sources.append(WebSource(url, redact(title)[0][:140] if title != url else ""))
+        if len(sources) == 5:
             break
-    return "\n\n<b>Источники</b>\n" + "\n".join(lines) if lines else ""
+    return tuple(sources)
 
 
 def attachment_input(
@@ -358,9 +379,15 @@ class Conversation:
     def current_model(self) -> str:
         return self.dialogues.current.model or self.settings.model
 
-    def request(self, question: str, *, explicit_web: bool = False, incident: bool = False) -> Request:
+    def request(
+        self, question: str, *, explicit_web: bool = False, incident: bool = False,
+        reply_context: str | None = None,
+    ) -> Request:
         dialogue = self.dialogues.current
         clean, _ = redact(question)
+        if reply_context is not None:
+            selected_text, _ = redact(reply_context)
+            return Request(clean, (), {}, self.current_model, reply_context=selected_text)
         return Request(
             clean, tuple(dialogue.turns), {} if explicit_web else dict(dialogue.files),
             self.current_model, explicit_web, incident, dialogue.search,
@@ -386,10 +413,15 @@ class Conversation:
             guidance.append(ATTACHMENT_GUIDANCE)
         if incident:
             guidance.append(INCIDENT_GUIDANCE)
+        if request.reply_context is not None:
+            guidance.append(
+                "Пользователь уточняет выбранное сообщение Telegram. Поле «Выбранное сообщение» "
+                "содержит справочный текст. Ответь на запрос из поля «Уточнение»."
+            )
 
         messages = [{"role": "system", "content": "\n\n".join(guidance)}]
         recent_turns = []
-        remaining = 24_000
+        remaining = HISTORY_CONTEXT_LIMIT
         for user_text, reply, file_turn in reversed(request.turns):
             if use_web and file_turn:
                 continue
@@ -405,6 +437,12 @@ class Conversation:
                 previous["server_tool_calls"] = reply.web_calls
             messages.append(previous)
         content, inputs, evidence = await asyncio.to_thread(attachment_input, question, files, request.search)
+        if request.reply_context is not None:
+            content = json.dumps(
+                {"Выбранное сообщение": request.reply_context, "Уточнение": question},
+                ensure_ascii=False,
+            )
+            inputs = "выбранное сообщение Telegram"
         messages.append({"role": "user", "content": content})
 
         client = self.client
@@ -472,8 +510,13 @@ async def download_input(bot: Bot, item: Document | PhotoSize, limit: int) -> by
         return data.getvalue()
 
 
+def account_line(user_id: int, username: str, name: str, label: str = "") -> str:
+    profile = " ".join(part for part in (f"@{username}" if username else "", name) if part)
+    return " — ".join(part for part in (str(user_id), profile, label if label != name else "") if part)
+
+
 class RouteUsers(BaseMiddleware):
-    IMMEDIATE = {"/id", "/start", "/help", "/stop", "/status", "/users", "/allow", "/revoke"}
+    IMMEDIATE = {"/id", "/start", "/help", "/stop", "/status", "/version", "/users", "/allow", "/revoke"}
 
     def __init__(self, conversations: dict[int, Conversation], seed: Conversation, access: Access, jobs: Jobs):
         self.conversations = conversations
@@ -491,6 +534,9 @@ class RouteUsers(BaseMiddleware):
         if not allowed and command not in {"/id", "/start"}:
             return None
         if allowed:
+            if user_id != self.access.owner:
+                user = event.from_user
+                self.access.record_profile(user_id, user.username or "", " ".join(user.full_name.split()))
             if user_id not in self.conversations:
                 self.conversations[user_id] = Conversation(self.seed.settings, self.seed.client)
             data["conversation"] = self.conversations[user_id]
@@ -508,6 +554,14 @@ def make_router(conversation: Conversation, access: Access | None = None, jobs: 
     jobs = jobs if jobs is not None else Jobs()
     conversations = {owner: conversation}
     router.message.outer_middleware(RouteUsers(conversations, conversation, access, jobs))
+    try:
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        version = ""
+
+    @router.message(Command("version"))
+    async def show_version(message: Message) -> None:
+        await message.answer(f"LLMBot {version}" if version else "Версия LLMBot неизвестна.")
 
     @router.message(Command("id"))
     async def show_id(message: Message) -> None:
@@ -521,25 +575,50 @@ def make_router(conversation: Conversation, access: Access | None = None, jobs: 
         if not access.permits(message.from_user.id):
             await message.answer("Доступ выдаёт владелец бота. Отправьте /id и передайте ему свой Telegram ID.")
             return
-        admin = "\n\n/allow ID [имя] · /revoke ID · /users" if message.from_user.id == owner else ""
-        await message.answer(HELP + admin)
+        admin = ACCESS_HELP if message.from_user.id == owner else ""
+        for chunk, entities in formatted_chunks(HELP + admin):
+            await message.answer(chunk, entities=entities)
 
     @router.message(Command("allow", "revoke", "users"))
-    async def manage_access(message: Message, command: CommandObject) -> None:
+    async def manage_access(message: Message, command: CommandObject, bot: Bot) -> None:
         if message.from_user.id != owner:
             await message.answer("Управление доступом доступно владельцу бота.")
             return
         if command.command.lower() == "users":
-            rows = [f"Владелец: {owner}", "Разрешённые аккаунты:"]
-            rows.extend(f"{user_id} — {label}" if label else str(user_id) for user_id, label in access.users())
-            if len(rows) == 2:
+            missing = [user_id for user_id, username, name, _ in access.users() if not (username or name)]
+            if missing:
+                slots = asyncio.Semaphore(4)
+
+                async def load_profile(user_id: int) -> None:
+                    async with slots:
+                        try:
+                            chat = await bot.get_chat(user_id, request_timeout=3)
+                        except TelegramAPIError:
+                            return
+                        if chat.type == ChatType.PRIVATE and chat.id == user_id:
+                            name = " ".join(f"{chat.first_name or ''} {chat.last_name or ''}".split())
+                            access.record_profile(user_id, chat.username or "", name)
+
+                try:
+                    await asyncio.wait_for(asyncio.gather(*(load_profile(user_id) for user_id in missing)), timeout=4)
+                except asyncio.TimeoutError:
+                    pass
+            user = message.from_user
+            owner_profile = account_line(owner, user.username or "", " ".join(user.full_name.split()))
+            rows = [f"Владелец: {owner_profile}", "Разрешённые аккаунты:"]
+            accounts = access.users()
+            rows.extend(account_line(*entry) for entry in accounts)
+            if not accounts:
                 rows.append("Список пуст.")
+            elif any(not (username or name) for _, username, name, _ in accounts):
+                rows.append("\nЕсли виден только ID или подпись, попросите пользователя отправить /start этому боту.")
             for chunk in telegram_chunks("\n".join(rows)):
                 await message.answer(chunk)
             return
         raw_id, _, raw_label = (command.args or "").strip().partition(" ")
         if not re.fullmatch(r"[0-9]{1,16}", raw_id) or not 0 < int(raw_id) < 2**52:
-            await message.answer("Укажите числовой Telegram ID. Получатель может узнать его командой /id.")
+            example = "/allow 123456789 Анна" if command.command.lower() == "allow" else "/revoke 123456789"
+            await message.answer(f"Укажите числовой Telegram ID. Пример: {example}. Узнать свой ID можно командой /id.")
             return
         user_id = int(raw_id)
         if user_id == owner:
@@ -739,8 +818,14 @@ def make_router(conversation: Conversation, access: Access | None = None, jobs: 
             markup = InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="Повторить другой моделью", callback_data=f"retry:{retry.token}")
             ]])
-        rendered = reply.text + reply.sources + reply.evidence + "\n\n<i>" + escape(status) + "</i>"
-        chunks = list(formatted_chunks(rendered))
+        parts: list[str | TextLink] = []
+        if reply.sources:
+            parts.append("\n\n<b>Источники</b>")
+            for source in reply.sources:
+                parts.append(f"\n• {escape(source.title)} — " if source.title else "\n• ")
+                parts.append(TextLink("Ссылка на источник", source.url))
+        parts.append(f"{reply.evidence}\n\n<i>{escape(status)}</i>")
+        chunks = list(formatted_chunks(normalize_model_markup(reply.text), *parts))
         for index, (chunk, entities) in enumerate(chunks):
             keyboard = markup if index == len(chunks) - 1 else None
             try:
@@ -748,8 +833,13 @@ def make_router(conversation: Conversation, access: Access | None = None, jobs: 
             except TelegramBadRequest:
                 if not entities:
                     raise
-                await message.answer(chunk, link_preview_options=preview_options, reply_markup=keyboard)
-        dialogue.turns.append((request.question, reply, bool(request.files)))
+                LOG.warning("Telegram вернул Bad Request при отправке форматированного ответа. Повторяем без оформления.")
+                fallback = list(telegram_chunks(links_as_text(chunk, entities)))
+                for part in fallback[:-1]:
+                    await message.answer(part, link_preview_options=preview_options)
+                await message.answer(fallback[-1], link_preview_options=preview_options, reply_markup=keyboard)
+        if request.reply_context is None:
+            dialogue.turns.append((request.question, reply, bool(request.files)))
         dialogue.last_status = status
         dialogue.retry = retry
         if request.incident:
@@ -814,7 +904,10 @@ def make_router(conversation: Conversation, access: Access | None = None, jobs: 
             return
         files = [(number, item) for number, item in dialogue.files.items() if item.text and not item.pages]
         if not files:
-            await message.answer("Сначала прикрепите текстовый журнал. Поиск по интервалу работает с его временными метками.")
+            await message.answer(
+                "Сначала отправьте журнал как файл .log или .txt в активный диалог. "
+                "После подтверждения загрузки повторите /find. Для поиска по времени нужны метки в журнале."
+            )
             return
         lines = []
         remaining = 20
@@ -870,7 +963,13 @@ def make_router(conversation: Conversation, access: Access | None = None, jobs: 
 
     @router.message(F.text)
     async def text_question(message: Message, bot: Bot, conversation: Conversation) -> None:
-        await answer_question(message, bot, conversation, message.text.strip())
+        question = message.text.strip()
+        selected = message.reply_to_message
+        if selected and selected.text and selected.from_user and selected.from_user.id == bot.id:
+            request = conversation.request(question, reply_context=selected.text)
+            await answer_question(message, bot, conversation, question, request=request)
+            return
+        await answer_question(message, bot, conversation, question)
 
     @router.message(F.photo | F.document)
     async def attached_question(message: Message, bot: Bot, conversation: Conversation) -> None:
@@ -951,6 +1050,7 @@ async def run(settings: Settings) -> None:
             BotCommand(command="chat", description="Диалоги и переключение"),
             BotCommand(command="files", description="Вложения текущего диалога"),
             BotCommand(command="status", description="Модель, веб и состояние диалога"),
+            BotCommand(command="version", description="Версия LLMBot"),
             BotCommand(command="model", description="Выбрать текстовую модель"),
             BotCommand(command="incident", description="Разобрать инцидент"),
             BotCommand(command="find", description="Поиск по журналам"),

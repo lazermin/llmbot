@@ -25,7 +25,7 @@ Telegram-бот для работы с LLM в личных чатах: диал�
 ## Установка
 
 ```bash
-unzip llmbot-1.4.3.zip
+unzip llmbot-1.4.7.zip
 cd llmbot
 bash install.sh
 ```
@@ -33,6 +33,12 @@ bash install.sh
 Скрипт сам определит режим: от root создаётся системный сервис в `/opt/llmbot` с настройками в `/etc/llmbot/.env`, от обычного пользователя — пользовательский сервис. Мастер запросит `BOT_TOKEN`, `ADMIN_ID` и параметры модели. Для запуска без systemd используйте `bash install.sh --no-service`.
 
 Подробности, ручная установка, обновление и диагностика — в [HELP.md](HELP.md).
+
+Для системной установки начиная с 1.4.7 доступно обновление со стабильного тега GitHub.
+
+```bash
+sudo bash /opt/llmbot/update.sh --from-git
+```
 
 ## Конфигурация
 
